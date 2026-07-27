@@ -336,17 +336,32 @@
                                 <button onclick="filterStockTable('clean')" id="btn-filter-stock-clean" class="btn-filter text-emerald-400">السجلات السليمة</button>
                             </div>
                         </div>
-                        
+
+                        <!-- Search bar -->
+                        <div class="flex gap-2 mb-3 items-center">
+                            <div style="position:relative;flex:1">
+                                <i class="fa-solid fa-magnifying-glass" style="position:absolute;right:12px;top:50%;transform:translateY(-50%);color:var(--text-dim);pointer-events:none"></i>
+                                <input type="text" id="stock-search-input" placeholder="بحث في السجلات: مكتب، طعم، تشغيلة، ملاحظات..." 
+                                    class="form-input w-full" style="padding-right:38px" 
+                                    oninput="applyStockTableSearch()">
+                            </div>
+                            <button onclick="document.getElementById('stock-search-input').value='';applyStockTableSearch()" 
+                                class="btn btn-secondary btn-sm" title="مسح البحث">
+                                <i class="fa-solid fa-xmark"></i>
+                            </button>
+                            <span id="stock-search-count" class="text-xs text-zinc-500"></span>
+                        </div>
+
                         <div class="table-responsive max-h-500 overflow-y-auto">
-                            <table class="data-table">
-                                <thead class="sticky-thead">
+                            <table class="data-table" id="stock-results-table">
+                                <thead class="sticky-thead" id="stock-results-thead">
                                     <tr>
-                                        <th>الصف</th>
-                                        <th>مكتب الصحة</th>
-                                        <th>الطعم</th>
-                                        <th>رقم التشغيلة</th>
-                                        <th>الرصيد المتبقي</th>
-                                        <th>الحالة المكتشفة</th>
+                                        <th class="sortable-th" onclick="sortStockTable('rowNum')" id="th-rowNum" title="رتب حسب رقم الصف">الصف <span class="sort-icon">&#8597;</span></th>
+                                        <th class="sortable-th" onclick="sortStockTable('office')" id="th-office" title="رتب حسب مكتب الصحة">مكتب الصحة <span class="sort-icon">&#8597;</span></th>
+                                        <th class="sortable-th" onclick="sortStockTable('vaccine')" id="th-vaccine" title="رتب حسب الطعم">الطعم <span class="sort-icon">&#8597;</span></th>
+                                        <th class="sortable-th" onclick="sortStockTable('batchId')" id="th-batchId" title="رتب حسب رقم التشغيلة">رقم التشغيلة <span class="sort-icon">&#8597;</span></th>
+                                        <th class="sortable-th" onclick="sortStockTable('remaining')" id="th-remaining" title="رتب حسب الرصيد المتبقي">الرصيد المتبقي <span class="sort-icon">&#8597;</span></th>
+                                        <th class="sortable-th" onclick="sortStockTable('status')" id="th-status" title="رتب حسب الحالة">الحالة المكتشفة <span class="sort-icon">&#8597;</span></th>
                                         <th>المخالفات والملاحظات</th>
                                     </tr>
                                 </thead>
@@ -701,6 +716,7 @@
                             <option value="excessive_stock">التخزين الزائد</option>
                             <option value="duplicate_entries">تكرار إدخال البيانات</option>
                             <option value="doses_capacity_match">مطابقة عدد الجرعات بسعة العبوة</option>
+                            <option value="multi_batch_open">منع تعدد التشغيلات المفتوحة</option>
                         </select>
                         <button onclick="addExceptionRule()" class="btn btn-primary">إضافة استثناء</button>
                     </div>
@@ -752,7 +768,8 @@
                                 <th style="text-align:center" title="فحص الرصيد المتبقي مضاعف لسعة العبوة">فحص المتبقي</th>
                                 <th style="text-align:center">يُسمح بالهادر</th>
                                 <th style="text-align:center">يُسمح بالإعدام</th>
-                                <th style="text-align:center;width:50px">حذف</th>
+                                <th style="text-align:center" title="مفعّل: مسموح لهذا اللقاح بفتح عبوات من تشغيلتين مختلفتين في نفس الوقت (لا يُفحص) | معطل: يُفحص ويُنبّه عند وجود عبوات مفتوحة لنفس اللقاح من تشغيلتين مختلفتين">يُسمح بتعدد التشغيلات</th>
+                                 <th style="text-align:center;width:50px">حذف</th>
                             </tr>
                         </thead>
                             <tbody id="vaccine-rules-tbody">
@@ -782,6 +799,10 @@
                             <label style="display:flex;align-items:center;gap:6px;color:var(--text-dim);font-size:0.85rem;cursor:pointer">
                                 <label class="toggle-switch"><input type="checkbox" id="vr-destroyed"><span class="slider-toggle"></span></label>
                                 <span>إعدام</span>
+                            </label>
+                            <label style="display:flex;align-items:center;gap:6px;color:var(--text-dim);font-size:0.85rem;cursor:pointer" title="مفعّل = يُسمح ولا يُفحص | معطل = يُفحص ويُنبّه عند وجود عبوات مفتوحة لنفس اللقاح من تشغيلتين مختلفتين">
+                                <label class="toggle-switch"><input type="checkbox" id="vr-allow-multi-batch"><span class="slider-toggle"></span></label>
+                                <span>يُسمح بتعدد التشغيلات</span>
                             </label>
                             <button onclick="addVaccineRule()" class="btn btn-primary">إضافة / تحديث</button>
                         </div>
@@ -895,6 +916,9 @@
                             </button>
                         </div>
                         <p id="cloud-sync-status" class="text-xs text-zinc-500 mt-3 text-center"></p>
+                        <div id="cloud-backup-history" class="mt-4 text-right" style="max-height:320px;overflow-y:auto;border-top:1px solid rgba(255,255,255,0.07);padding-top:12px">
+                            <p class="text-xs text-zinc-500">سجل النسخ يظهر بعد تسجيل الدخول</p>
+                        </div>
                     </div>
 
                     <!-- Firebase Status (config is hard-coded — no user input needed) -->
@@ -957,12 +981,10 @@
         <div id="tab-about" class="tab-panel hidden">
             <div class="about-me-container max-w-2xl mx-auto glass p-8 rounded-3xl text-center">
                 <img src="./about-me.jpg" alt="Wael Sayed" class="profile-avatar mx-auto mb-6">
-                <h2 class="section-title text-2xl mb-2">Designed by Wael Sayed</h2>
-                <h3 class="text-violet-400 font-medium mb-4">Software Developer & Language Enthusiast</h3>
+                <h2 class="section-title text-2xl mb-2" id="dev-name-lbl">وائل سيد</h2>
+                <h3 class="text-violet-400 font-medium mb-4" id="dev-title-lbl">مطور برمجيات ومهتم بلغات التطوير</h3>
                 
-                <p class="text-zinc-300 max-w-lg mx-auto mb-8 leading-relaxed">
-                    Hello! I'm Wael, a passionate developer and language enthusiast. I built DeutschMeister Pro and VaxGuard Pro to provide seamless learning, assessment, and stock validation tools. This system helps public health offices check vaccine stocks, track batch details, and manage databases efficiently with dynamic customization.
-                </p>
+                <p class="text-zinc-300 max-w-lg mx-auto mb-8 leading-relaxed" id="dev-bio-lbl">مرحباً! أنا وائل، مطور برمجيات شغوف ومحب للغات البرمجة والتحليل الإحصائي. قمت بتطوير منظومة VaxGuard Suite لتأمين ومطابقة أرصدة اللقاحات ومراجعة جداول تطعيمات الأطفال لمساعدة الوحدات ومكاتب الصحة العامة على تأدية مهامهم بكفاءة ودقة عالية.</p>
                 
                 <div class="flex justify-center gap-4 flex-wrap">
                     <a href="https://linkedin.com" target="_blank" class="btn btn-secondary text-sm"><i class="fa-brands fa-linkedin text-violet-400"></i> LinkedIn</a>

@@ -873,6 +873,40 @@ body {
   border-color: var(--cyan);
 }
 
+/* ── Sortable table headers ─────────────────────────────────── */
+.sortable-th {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: color 0.15s, background 0.15s;
+  position: relative;
+}
+.sortable-th:hover {
+  color: var(--cyan);
+  background: rgba(34, 211, 238, 0.06);
+}
+.sortable-th.sort-asc,
+.sortable-th.sort-desc {
+  color: var(--cyan);
+  background: rgba(34, 211, 238, 0.08);
+}
+.sort-icon {
+  display: inline-block;
+  margin-right: 4px;      /* RTL: icon sits to the left of text */
+  font-size: 0.75em;
+  opacity: 0.45;
+  transition: opacity 0.15s, transform 0.2s;
+}
+.sortable-th:hover .sort-icon { opacity: 0.8; }
+.sortable-th.sort-asc .sort-icon {
+  opacity: 1;
+  content: '▲';
+}
+.sortable-th.sort-desc .sort-icon {
+  opacity: 1;
+}
+
+
 /* Close modal button */
 .btn-close-modal {
   background: rgba(255, 255, 255, 0.05);

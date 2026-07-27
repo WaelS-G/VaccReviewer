@@ -165,10 +165,10 @@ async function initializeApp() {
     } else {
         isDark = true;
         document.documentElement.classList.remove('light');
-        const icon = document.getElementById('theme-icon');
-        if (icon) icon.className = 'fa-solid fa-moon';
+        const icon2 = document.getElementById('theme-icon');
+        if (icon2) icon2.className = 'fa-solid fa-moon';
     }
-    
+
     // Sync language and translate static elements
     applyLanguage();
 
@@ -192,7 +192,8 @@ async function seedDefaultRules() {
         { ruleKey: 'zero_usage_mismatch', enabled: 1 },
         { ruleKey: 'excessive_stock', enabled: 1 },
         { ruleKey: 'duplicate_entries', enabled: 1 },
-        { ruleKey: 'doses_capacity_match', enabled: 1 }
+        { ruleKey: 'doses_capacity_match', enabled: 1 },
+        { ruleKey: 'multi_batch_open', enabled: 1 }
     ];
     for (let r of rules) {
         const exists = await db.rules_config.get(r.ruleKey);
@@ -523,7 +524,8 @@ function renderRulesControlUI() {
         'zero_usage_mismatch': { title: 'مخالفة الصرف الصفري', desc: 'يمنع تسجيل هادر/معدم إذا كان عدد المتطعمين يساوي صفر' },
         'excessive_stock': { title: 'حدود التخزين الزائد', desc: 'تنبيه عند تجاوز الرصيد المتبقي للمتوسط الشهري المعتمد بمقدار المعامل' },
         'duplicate_entries': { title: 'منع تكرار تسجيل البيانات', desc: 'تنبيه عند وجود تكرار إدخال لنفس التشغيلة للوحدة بنفس تاريخ الدخول' },
-        'doses_capacity_match': { title: 'مطابقة عدد الجرعات المعطاة بسعة العبوة', desc: 'يفرض أن يكون عدد الجرعات المعطاة (المتطعمين) مضاعفاً لسعة العبوة — لأن العبوة تُفتح كاملةً ولا يُصرف منها جزء' }
+        'doses_capacity_match': { title: 'مطابقة عدد الجرعات المعطاة بسعة العبوة', desc: 'يفرض أن يكون عدد الجرعات المعطاة (المتطعمين) مضاعفاً لسعة العبوة — لأن العبوة تُفتح كاملةً ولا يُصرف منها جزء' },
+        'multi_batch_open':     { title: 'منع فتح تشغيلات متعددة لنفس اللقاح', desc: 'تنبيه عندما يوجد لنفس المكتب ونفس اللقاح أكثر من تشغيلة مفتوحة بها رصيد متبقي (متبقى > 0) — تشغيلة بها صفر متبقى تُعتبر مغلقة (قابل للتخصيص لكل لقاح)' }
     };
 
     Object.keys(ruleLabels).forEach(key => {
@@ -794,6 +796,31 @@ function resetStockUpload() {
     document.getElementById('stock-upload-zone')?.classList.remove('hidden');
     document.getElementById('stock-mapping-container')?.classList.add('hidden');
     document.getElementById('stock-results-container')?.classList.add('hidden');
+}
+
+function resetBatchUpload() {
+    // Clear batch verifier state
+    currentBatchWorkbook = null;
+    currentBatchSheet    = null;
+    batchHeaders         = [];
+    batchRows            = [];
+    batchMapping         = {};
+    batchResults         = [];
+
+    // Reset UI
+    const previewTable = document.getElementById('batch-preview-table');
+    if (previewTable) previewTable.innerHTML = '';
+    const mappingFields = document.getElementById('batch-mapping-fields');
+    if (mappingFields) mappingFields.innerHTML = '';
+    const resultsBody = document.getElementById('batch-results-tbody');
+    if (resultsBody) resultsBody.innerHTML = '';
+
+    const fileInput = document.getElementById('batch-file-input');
+    if (fileInput) fileInput.value = '';
+
+    document.getElementById('batch-upload-zone')?.classList.remove('hidden');
+    document.getElementById('batch-mapping-container')?.classList.add('hidden');
+    document.getElementById('batch-results-container')?.classList.add('hidden');
 }
 
 function renderStockPreview() {
@@ -1090,6 +1117,73 @@ async function runStockValidation() {
         populateExceptionsDropdowns();
     }
 
+    // ── 7. Multi-Batch Open Check ─────────────────────────────────────────
+    // Runs after main loop: groups rows by office+vaccine, checks distinct batchIds
+    // ONLY counts batches with remaining stock > 0 (المتبقى > 0 = still open)
+    if (rulesConfig['multi_batch_open'] && batchColIdx !== -1) {
+        // Build map: (office, vaccine) -> Set of distinct batchIds that still have remaining > 0
+        const batchMap = new Map();
+        stockRows.forEach(row => {
+            const rawO = String(row.values[officeColIdx] || '').trim();
+            const rawV = String(row.values[vaccineColIdx] || '').trim();
+            if (!rawO || !rawV) return;
+            const office  = translateName('office', rawO);
+            const vaccine = translateName('vaccine', rawV);
+            const bid     = batchColIdx !== -1 && row.values[batchColIdx] !== undefined
+                ? String(row.values[batchColIdx]).trim() : '';
+            if (!bid) return;
+
+            // Get remaining stock value
+            const remaining = remainingColIdx !== -1 && row.values[remainingColIdx] !== undefined
+                ? parseFloat(String(row.values[remainingColIdx]).replace(/,/g, '')) : 0;
+            if (remaining <= 0) return; // batch is fully exhausted, skip
+
+            // Determine dosesPerVial for this vaccine
+            const vLowR = vaccine.toLowerCase();
+            const vRuleR = vaccineRules.find(r => r.vaccine.toLowerCase() === vLowR)
+                        || vaccineRules.find(r => vLowR.includes(r.vaccine.toLowerCase()) && r.vaccine.length > 3);
+            const dpv = vRuleR ? (vRuleR.dosesPerVial || 1) : 1;
+
+            // A batch is "open" (has a partially-used vial) only when:
+            // remaining % dosesPerVial !== 0
+            // If remaining is a clean multiple of dosesPerVial → all vials are sealed/intact → NOT open
+            // Example: الثلاثى dpv=10: remaining=30 → 30%10=0 (closed), remaining=35 → 35%10=5 (OPEN)
+            if (dpv > 1 && remaining % dpv === 0) return; // all vials sealed, batch is not "open"
+
+            const k = office + '||' + vaccine;
+            if (!batchMap.has(k)) batchMap.set(k, { office, vaccine, batches: new Set() });
+            batchMap.get(k).batches.add(bid);
+        });
+
+        batchMap.forEach(({ office, vaccine, batches }) => {
+            if (batches.size <= 1) return;
+
+            // Check per-vaccine rule: allowMultiBatch
+            const vLow2 = vaccine.toLowerCase();
+            const vRule2 = vaccineRules.find(r => r.vaccine.toLowerCase() === vLow2)
+                        || vaccineRules.find(r => vLow2.includes(r.vaccine.toLowerCase()) && r.vaccine.length > 3);
+            const allowed = vRule2 ? (vRule2.allowMultiBatch === true) : false;
+            if (allowed) return;
+
+            // Check exception
+            const hasEx = exceptionRules.some(ex => ex.office === office && ex.vaccine === vaccine && ex.ruleKey === 'multi_batch_open');
+            if (hasEx) return;
+
+            // Flag: add issue to ALL rows for this office+vaccine
+            stockResults.forEach(r => {
+                if (r.office === office && r.vaccine === vaccine) {
+                    const msg = `تشغيلات متعددة بها عبوات مفتوحة لطعم ${vaccine} (${batches.size} تشغيلات برصيد متبقٍ غير مضاعف لسعة العبوة: ${[...batches].join('، ')}) — يجب إغلاق التشغيلة السابقة قبل فتح عبوة من تشغيلة جديدة`;
+                    if (!r.issues.includes(msg)) {
+                        r.issues.push(msg);
+                        r.issueTypes.push('duplicate');
+                        totalIssues++;
+                        officesWithIssues.add(office);
+                    }
+                }
+            });
+        });
+    }
+
     // Save to Database History
     const historyItem = {
         date: new Date(),
@@ -1126,28 +1220,87 @@ async function runStockValidation() {
     renderDashboardData();
 }
 
-function renderStockResultsTable(filter = 'all') {
+// ── Sort & Search state ──────────────────────────────────────────────────────
+let _stockSortCol = 'rowNum';   // current sort column key
+let _stockSortDir = 'asc';      // 'asc' | 'desc'
+let _stockFilter  = 'all';      // 'all' | 'issue' | 'clean'
+
+function renderStockResultsTable(filter = _stockFilter) {
+    _stockFilter = filter;
     const tbody = document.getElementById('stock-results-tbody');
     tbody.innerHTML = '';
-
-    let filtered = stockResults;
-    if (filter === 'issue') filtered = stockResults.filter(r => r.issues.length > 0);
-    else if (filter === 'clean') filtered = stockResults.filter(r => r.issues.length === 0);
 
     document.getElementById('btn-filter-stock-all').classList.toggle('active', filter === 'all');
     document.getElementById('btn-filter-stock-issue').classList.toggle('active', filter === 'issue');
     document.getElementById('btn-filter-stock-clean').classList.toggle('active', filter === 'clean');
 
+    // 1. Tab filter
+    let filtered = stockResults;
+    if (filter === 'issue') filtered = stockResults.filter(r => r.issues.length > 0);
+    else if (filter === 'clean') filtered = stockResults.filter(r => r.issues.length === 0);
+
+    // 2. Search query
+    const searchEl = document.getElementById('stock-search-input');
+    const query = searchEl ? searchEl.value.trim().toLowerCase() : '';
+    if (query) {
+        filtered = filtered.filter(r =>
+            (r.office  || '').toLowerCase().includes(query) ||
+            (r.vaccine || '').toLowerCase().includes(query) ||
+            (r.batchId || '').toLowerCase().includes(query) ||
+            r.issues.join(' ').toLowerCase().includes(query) ||
+            String(r.rowNum).includes(query)
+        );
+    }
+
+    // 3. Sort
+    filtered = [...filtered].sort((a, b) => {
+        if (_stockSortCol === 'remaining' || _stockSortCol === 'rowNum') {
+            const va = parseFloat(a[_stockSortCol]) || 0;
+            const vb = parseFloat(b[_stockSortCol]) || 0;
+            return _stockSortDir === 'asc' ? va - vb : vb - va;
+        }
+        if (_stockSortCol === 'status') {
+            const score = r => r.isExpired ? 2 : r.issues.length > 0 ? 1 : 0;
+            return _stockSortDir === 'asc' ? score(a) - score(b) : score(b) - score(a);
+        }
+        const va = String(a[_stockSortCol] || '');
+        const vb = String(b[_stockSortCol] || '');
+        const cmp = va.localeCompare(vb, 'ar');
+        return _stockSortDir === 'asc' ? cmp : -cmp;
+    });
+
+    // 4. Update sort arrows in headers
+    ['rowNum','office','vaccine','batchId','remaining','status'].forEach(col => {
+        const th = document.getElementById('th-' + col);
+        if (!th) return;
+        th.classList.remove('sort-asc','sort-desc');
+        const icon = th.querySelector('.sort-icon');
+        if (col === _stockSortCol) {
+            th.classList.add(_stockSortDir === 'asc' ? 'sort-asc' : 'sort-desc');
+            if (icon) icon.innerHTML = _stockSortDir === 'asc' ? '&#9650;' : '&#9660;';
+        } else {
+            if (icon) icon.innerHTML = '&#8597;';
+        }
+    });
+
+    // 5. Result count badge
+    const countEl = document.getElementById('stock-search-count');
+    if (countEl) {
+        countEl.textContent = query
+            ? `${filtered.length} / ${stockResults.length} سجل`
+            : `${filtered.length} سجل`;
+    }
+
     if (filtered.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="text-center text-zinc-500 py-8">لا توجد سجلات تطابق الفلتر المختار</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="text-center text-zinc-500 py-8">${query ? 'لا توجد نتائج للبحث' : 'لا توجد سجلات تطابق الفلتر المختار'}</td></tr>`;
         return;
     }
 
     filtered.forEach(r => {
         const hasIssues = r.issues.length > 0;
         const rowClass = r.isExpired ? 'row-expired' : (hasIssues ? 'row-has-issues' : '');
-        const badgeHTML = r.isExpired 
-            ? '<span class="badge badge-danger">منتهي الصلاحية</span>' 
+        const badgeHTML = r.isExpired
+            ? '<span class="badge badge-danger">منتهي الصلاحية</span>'
             : (hasIssues ? '<span class="badge badge-warning">تنبيه ومخالفات</span>' : '<span class="badge badge-success">سليم</span>');
 
         tbody.innerHTML += `
@@ -1169,6 +1322,18 @@ function renderStockResultsTable(filter = 'all') {
 function filterStockTable(filter) {
     renderStockResultsTable(filter);
 }
+
+function sortStockTable(col) {
+    // Toggle direction if same column, else reset to asc
+    _stockSortDir = (_stockSortCol === col && _stockSortDir === 'asc') ? 'desc' : 'asc';
+    _stockSortCol = col;
+    renderStockResultsTable(_stockFilter);
+}
+
+function applyStockTableSearch() {
+    renderStockResultsTable(_stockFilter);
+}
+
 
 // Export styled Excel based on issue severity colors
 async function exportStockExcel(allRows = true) {
@@ -1204,6 +1369,12 @@ async function exportStockExcel(allRows = true) {
     const duplicateBorder = { bottom: { style: 'thin', color: { argb: 'AB47BC' } }, top: { style: 'thin', color: { argb: 'AB47BC' } }, left: { style: 'thin', color: { argb: 'AB47BC' } }, right: { style: 'thin', color: { argb: 'AB47BC' } } };
 
     let recordsToExport = allRows ? stockResults : stockResults.filter(r => r.issues.length > 0);
+    // Always sort by office (مكتب الصحة) then vaccine before export
+    recordsToExport = [...recordsToExport].sort((a, b) => {
+        const offCmp = (a.office || '').localeCompare(b.office || '', 'ar');
+        if (offCmp !== 0) return offCmp;
+        return (a.vaccine || '').localeCompare(b.vaccine || '', 'ar');
+    });
 
     recordsToExport.forEach(r => {
         const rowData = { ...r.originalRow };
@@ -2010,6 +2181,13 @@ async function exportBatchExcel(mode = 'full') {
     let records = batchResults;
     if (mode === 'unregistered') records = batchResults.filter(r => r.status === 'unregistered');
     else if (mode === 'mismatch') records = batchResults.filter(r => r.status === 'mismatch');
+    // Always sort by office column (مكتب الصحة) then by batchId before export
+    const _offKeyB = batchMapping && batchMapping.office ? batchHeaders.indexOf(batchMapping.office) : -1;
+    records = [...records].sort((a, b) => {
+        const aOff = _offKeyB !== -1 ? String(a.originalRow[batchHeaders[_offKeyB]] || '') : '';
+        const bOff = _offKeyB !== -1 ? String(b.originalRow[batchHeaders[_offKeyB]] || '') : '';
+        return aOff.localeCompare(bOff, 'ar');
+    });
 
     records.forEach(r => {
         const rowData = { ...r.originalRow };
@@ -2864,6 +3042,10 @@ function updateGoogleUIState(user) {
         if (nameEl) nameEl.textContent = user.displayName || '';
         if (emailEl) emailEl.textContent = user.email || '';
 
+        // Start auto cloud backup timer and load history
+        startAutoCloudBackup();
+        setTimeout(() => renderCloudBackupHistory(), 1500);
+
         // Topbar
         if (topbarBtn) {
             topbarBtn.innerHTML = `<img src="${user.photoURL || ''}" width="22" height="22" alt="" style="border-radius:50%;object-fit:cover"><span class="hidden-google-name">${(user.displayName||'').split(' ')[0]}</span>`;
@@ -2905,90 +3087,137 @@ async function signOutGoogle(silent = false) {
     }
 }
 
-async function backupToCloud() {
+// ─── Cloud Backup Versioned System ──────────────────────────────────────────
+const CLOUD_BACKUP_MAX = 10;
+let _autoBackupCloudTimer = null;
+
+async function _buildCloudSnapshot() {
+    return {
+        savedAt: new Date().toISOString(),
+        rules_config:       await db.rules_config.toArray(),
+        exceptions:         await db.exceptions.toArray(),
+        ties:               await db.ties.toArray(),
+        vaccine_capacities: await db.vaccine_capacities.toArray(),
+        vaccine_rules:      await db.vaccine_rules.toArray(),
+        vaccine_packages:   await db.vaccine_packages.toArray(),
+        batches:            await db.batches.toArray(),
+        monthly_averages:   await db.monthly_averages.toArray(),
+        settings:           settings
+    };
+}
+
+async function _saveCloudSnapshot(type) {
+    const uid = currentUser.uid;
+    const ts  = new Date().toISOString().replace(/[:.]/g, '-');
+    const snapshot = await _buildCloudSnapshot();
+    await firebaseDb.doc(`users/${uid}/vaxguard_backups/${type}_${ts}`).set(snapshot);
+
+    // Prune: keep only latest CLOUD_BACKUP_MAX per type
+    // NOTE: No orderBy — sort client-side to avoid requiring a Firestore composite index
+    const allSnaps = await firebaseDb
+        .collection(`users/${uid}/vaxguard_backups`)
+        .get();
+    const typeDocs = allSnaps.docs
+        .filter(d => d.id.startsWith(type + '_'))
+        .sort((a, b) => a.id.localeCompare(b.id)); // oldest first (ISO timestamps sort lexicographically)
+    if (typeDocs.length > CLOUD_BACKUP_MAX) {
+        const toDelete = typeDocs.slice(0, typeDocs.length - CLOUD_BACKUP_MAX);
+        for (const d of toDelete) await d.ref.delete();
+    }
+}
+
+async function backupToCloud(type = 'manual') {
     if (!currentUser || !firebaseDb) {
         showToast('يرجى تسجيل الدخول أولاً', false);
         return;
     }
     const statusEl = document.getElementById('cloud-sync-status');
-    if (statusEl) statusEl.textContent = 'جاري رفع البيانات...';
-
+    const label = type === 'auto' ? 'تلقائية' : 'يدوية';
+    if (statusEl) statusEl.textContent = `جاري حفظ نسخة ${label}...`;
     try {
-        // Core config (small, safe to store in one doc)
-        const configData = {
-            updatedAt: new Date().toISOString(),
-            rules_config:      await db.rules_config.toArray(),
-            exceptions:        await db.exceptions.toArray(),
-            ties:              await db.ties.toArray(),
-            vaccine_capacities: await db.vaccine_capacities.toArray(),
-            vaccine_rules:     await db.vaccine_rules.toArray(),
-            vaccine_packages:  await db.vaccine_packages.toArray(),
-            settings:          settings
-        };
-
-        // User data (batches + averages — stored separately)
-        const userData = {
-            updatedAt: new Date().toISOString(),
-            batches:          await db.batches.toArray(),
-            monthly_averages: await db.monthly_averages.toArray()
-        };
-
-        const uid = currentUser.uid;
-        await firebaseDb.doc(`users/${uid}/vaxguard/config`).set(configData);
-        await firebaseDb.doc(`users/${uid}/vaxguard/data`).set(userData);
-
+        await _saveCloudSnapshot(type);
         const ts = new Date().toLocaleString('ar-EG');
-        if (statusEl) statusEl.textContent = `✅ تم الرفع بنجاح • ${ts}`;
-        showToast('✅ تم حفظ البيانات في السحابة', true);
+        if (statusEl) statusEl.textContent = `✅ تم الحفظ ال${label} • ${ts}`;
+        if (type === 'manual') {
+            showToast('✅ تم حفظ نسخة يدوية في السحابة', true);
+        }
+        renderCloudBackupHistory();
     } catch (err) {
         if (statusEl) statusEl.textContent = 'خطأ: ' + err.message;
-        showToast('خطأ في الرفع: ' + err.message, false);
+        if (type === 'manual') showToast('خطأ في الحفظ: ' + err.message, false);
+        console.error('Cloud backup error:', err);
     }
 }
 
-async function restoreFromCloud() {
-    if (!currentUser || !firebaseDb) {
-        showToast('يرجى تسجيل الدخول أولاً', false);
-        return;
-    }
+function startAutoCloudBackup() {
+    if (_autoBackupCloudTimer) clearInterval(_autoBackupCloudTimer);
+    _autoBackupCloudTimer = setInterval(() => {
+        if (currentUser && firebaseDb) backupToCloud('auto');
+    }, 5 * 60 * 1000); // every 5 minutes
+}
 
+async function renderCloudBackupHistory() {
+    const container = document.getElementById('cloud-backup-history');
+    if (!container || !currentUser || !firebaseDb) return;
+    container.innerHTML = '<p class="text-xs text-zinc-500">جاري تحميل السجل...</p>';
+    try {
+        const uid = currentUser.uid;
+        // NOTE: No orderBy — sort client-side to avoid requiring a Firestore composite index
+        const allSnaps = await firebaseDb
+            .collection(`users/${uid}/vaxguard_backups`)
+            .get();
+        if (allSnaps.empty) {
+            container.innerHTML = '<p class="text-xs text-zinc-500">لا توجد نسخ محفوظة بعد.</p>';
+            return;
+        }
+        // Sort by doc ID descending (newest first) — IDs are 'type_ISOtimestamp'
+        const sortedDocs = [...allSnaps.docs].sort((a, b) => b.id.localeCompare(a.id));
+        const manuals = [], autos = [];
+        sortedDocs.forEach(d => {
+            const data = d.data();
+            const isAuto = d.id.startsWith('auto_');
+            const ts = data.savedAt ? new Date(data.savedAt).toLocaleString('ar-EG') : d.id;
+            (isAuto ? autos : manuals).push({ id: d.id, ts });
+        });
+        const makeList = (items, label) => {
+            if (!items.length) return '';
+            return `<div class="mt-3">
+                <p class="text-xs font-semibold text-zinc-400 mb-1.5">${label}</p>
+                ${items.slice(0, CLOUD_BACKUP_MAX).map(e => `
+                <div class="flex items-center justify-between gap-2 py-1 px-2 rounded-lg mb-1" style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08)">
+                    <span class="text-xs text-zinc-300">${e.ts}</span>
+                    <button onclick="restoreCloudSnapshot('${e.id}')" class="btn btn-secondary btn-sm text-xs">
+                        <i class="fa-solid fa-rotate-left ml-1"></i>استعادة
+                    </button>
+                </div>`).join('')}
+            </div>`;
+        };
+        container.innerHTML = makeList(manuals, '✅ نسخ يدوية') + makeList(autos, '⏰ نسخ تلقائية');
+    } catch(e) { container.innerHTML = '<p class="text-xs text-rose-400">خطأ: ' + e.message + '</p>'; }
+}
+
+async function restoreCloudSnapshot(docId) {
+    if (!currentUser || !firebaseDb) return;
     showConfirmModal(
-        'استعادة من السحابة',
-        'سيتم استبدال بياناتك الحالية ببيانات السحابة. هل أنت متأكد؟',
+        'استعادة نسخة',
+        'سيتم استبدال بياناتك الحالية بهذه النسخة. هل أنت متأكد؟',
         async () => {
             const statusEl = document.getElementById('cloud-sync-status');
-            if (statusEl) statusEl.textContent = 'جاري تحميل البيانات...';
+            if (statusEl) statusEl.textContent = 'جاري الاستعادة...';
             try {
                 const uid = currentUser.uid;
-                const [configSnap, dataSnap] = await Promise.all([
-                    firebaseDb.doc(`users/${uid}/vaxguard/config`).get(),
-                    firebaseDb.doc(`users/${uid}/vaxguard/data`).get()
-                ]);
-
-                if (!configSnap.exists && !dataSnap.exists) {
-                    showToast('لا توجد نسخة سحابية محفوظة بعد', false);
-                    if (statusEl) statusEl.textContent = 'لا توجد بيانات محفوظة.';
-                    return;
-                }
-
-                if (configSnap.exists) {
-                    const c = configSnap.data();
-                    if (c.rules_config)      { await db.rules_config.clear();      await db.rules_config.bulkPut(c.rules_config); }
-                    if (c.exceptions)        { await db.exceptions.clear();        await db.exceptions.bulkPut(c.exceptions); }
-                    if (c.ties)              { await db.ties.clear();              await db.ties.bulkPut(c.ties); }
-                    if (c.vaccine_capacities){ await db.vaccine_capacities.clear();await db.vaccine_capacities.bulkPut(c.vaccine_capacities); }
-                    if (c.vaccine_rules)     { await db.vaccine_rules.clear();     await db.vaccine_rules.bulkPut(c.vaccine_rules); }
-                    if (c.vaccine_packages)  { await db.vaccine_packages.clear();  await db.vaccine_packages.bulkPut(c.vaccine_packages); }
-                    if (c.settings)          { settings = {...settings, ...c.settings}; localStorage.setItem('vaxguard_settings', JSON.stringify(settings)); }
-                }
-
-                if (dataSnap.exists) {
-                    const d = dataSnap.data();
-                    if (d.batches)          { await db.batches.clear();          await db.batches.bulkPut(d.batches); }
-                    if (d.monthly_averages) { await db.monthly_averages.clear(); await db.monthly_averages.bulkPut(d.monthly_averages); }
-                }
-
-                // Refresh all
+                const snap = await firebaseDb.doc(`users/${uid}/vaxguard_backups/${docId}`).get();
+                if (!snap.exists) { showToast('النسخة غير موجودة', false); return; }
+                const d = snap.data();
+                if (d.rules_config)       { await db.rules_config.clear();       await db.rules_config.bulkPut(d.rules_config); }
+                if (d.exceptions)         { await db.exceptions.clear();         await db.exceptions.bulkPut(d.exceptions); }
+                if (d.ties)               { await db.ties.clear();               await db.ties.bulkPut(d.ties); }
+                if (d.vaccine_capacities) { await db.vaccine_capacities.clear(); await db.vaccine_capacities.bulkPut(d.vaccine_capacities); }
+                if (d.vaccine_rules)      { await db.vaccine_rules.clear();      await db.vaccine_rules.bulkPut(d.vaccine_rules); }
+                if (d.vaccine_packages)   { await db.vaccine_packages.clear();   await db.vaccine_packages.bulkPut(d.vaccine_packages); }
+                if (d.batches)            { await db.batches.clear();            await db.batches.bulkPut(d.batches); }
+                if (d.monthly_averages)   { await db.monthly_averages.clear();   await db.monthly_averages.bulkPut(d.monthly_averages); }
+                if (d.settings)           { settings = {...settings, ...d.settings}; localStorage.setItem('vaxguard_settings', JSON.stringify(settings)); }
                 await refreshBatchesFromDB(); await refreshAveragesFromDB();
                 await refreshTiesFromDB(); await refreshExceptionsFromDB();
                 await refreshRulesFromDB(); await refreshCapacitiesFromDB();
@@ -2996,13 +3225,12 @@ async function restoreFromCloud() {
                 applySettingsToUI();
                 renderBatchDBTable(); renderAveragesTable(); renderNameTiesTable();
                 renderRulesControlUI(); populateExceptionsDropdowns();
-
                 const ts = new Date().toLocaleString('ar-EG');
-                if (statusEl) statusEl.textContent = `✅ تم الاستعادة بنجاح • ${ts}`;
-                showToast('✅ تمت استعادة بياناتك من السحابة', true);
-            } catch (err) {
+                if (statusEl) statusEl.textContent = `✅ تمت الاستعادة • ${ts}`;
+                showToast('✅ تمت استعادة النسخة بنجاح', true);
+            } catch(err) {
                 if (statusEl) statusEl.textContent = 'خطأ: ' + err.message;
-                showToast('خطأ في الاستعادة: ' + err.message, false);
+                showToast('خطأ: ' + err.message, false);
             }
         }
     );
@@ -3028,9 +3256,9 @@ async function seedDefaultVaccineRules() {
     const count = await db.vaccine_rules.count();
     if (count === 0) {
         const defaults = [
-            { vaccine: 'MMR',                               dosesPerVial: 10, wastageAllowed: true,  destroyedAllowed: true,  checkDoses: true, checkRemaining: true  },
-            { vaccine: 'بى سى جى',                          dosesPerVial: 20, wastageAllowed: true,  destroyedAllowed: true,  checkDoses: true, checkRemaining: true  },
-            { vaccine: 'شلل أطفال سابين',                   dosesPerVial: 1,  wastageAllowed: true,  destroyedAllowed: false , checkDoses: true, checkRemaining: false },
+            { vaccine: 'MMR',                               dosesPerVial: 10, wastageAllowed: true,  destroyedAllowed: true,  checkDoses: true, checkRemaining: true,  allowMultiBatch: true  },
+            { vaccine: 'بى سى جى',                          dosesPerVial: 20, wastageAllowed: true,  destroyedAllowed: true,  checkDoses: true, checkRemaining: true,  allowMultiBatch: true  },
+            { vaccine: 'شلل أطفال سابين',                   dosesPerVial: 1,  wastageAllowed: true,  destroyedAllowed: false , checkDoses: true, checkRemaining: false, allowMultiBatch: false },
             { vaccine: 'الخماسى',                           dosesPerVial: 1,  wastageAllowed: false, destroyedAllowed: false , checkDoses: true, checkRemaining: false },
             { vaccine: 'الثلاثى',                           dosesPerVial: 1,  wastageAllowed: false, destroyedAllowed: false , checkDoses: true, checkRemaining: false },
             { vaccine: 'شلل أطفال سولك',                    dosesPerVial: 1,  wastageAllowed: false, destroyedAllowed: false , checkDoses: true, checkRemaining: false },
@@ -3049,7 +3277,7 @@ function renderVaccineRulesTable() {
     tbody.innerHTML = '';
 
     if (vaccineRules.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-zinc-500 py-8">لا توجد قواعد مسجلة. قم بتحميل ملف إكسيل أو أضف يدوياً.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="text-center text-zinc-500 py-8">لا توجد قواعد مسجلة. قم بتحميل ملف إكسيل أو أضف يدوياً.</td></tr>';
         return;
     }
 
@@ -3063,6 +3291,7 @@ function renderVaccineRulesTable() {
             '<td style="text-align:center"><label class="toggle-switch"><input type="checkbox" ' + (r.checkRemaining === true ? 'checked' : '') + ' onchange="updateVaccineRuleToggle(&#39;' + vn + '&#39;, &#39;checkRemaining&#39;, this.checked)"><span class="slider-toggle"></span></label></td>' +
             '<td style="text-align:center"><label class="toggle-switch"><input type="checkbox" ' + (r.wastageAllowed ? 'checked' : '') + ' onchange="updateVaccineRuleToggle(&#39;' + vn + '&#39;, &#39;wastageAllowed&#39;, this.checked)"><span class="slider-toggle"></span></label></td>' +
             '<td style="text-align:center"><label class="toggle-switch"><input type="checkbox" ' + (r.destroyedAllowed ? 'checked' : '') + ' onchange="updateVaccineRuleToggle(&#39;' + vn + '&#39;, &#39;destroyedAllowed&#39;, this.checked)"><span class="slider-toggle"></span></label></td>' +
+            '<td style="text-align:center"><label class="toggle-switch" title="✅ مفعّل = يُسمح ولا يُفحص | ❌ معطل = يُفحص ويُنبّه عند وجود عبوات مفتوحة من تشغيلتين مختلفتين"><input type="checkbox" ' + (r.allowMultiBatch === true ? 'checked' : '') + ' onchange="updateVaccineRuleToggle(&#39;' + vn + '&#39;, &#39;allowMultiBatch&#39;, this.checked)"><span class="slider-toggle"></span></label></td>' +
             '<td style="text-align:center"><button onclick="deleteVaccineRule(&#39;' + vn + '&#39;)" class="btn btn-secondary btn-sm" title="حذف" style="color:var(--rose);border-color:rgba(239,68,68,0.3)"><i class="fa-solid fa-trash-can"></i></button></td>' +
             '</tr>';
     });
@@ -3076,7 +3305,8 @@ async function addVaccineRule() {
     if (!name) return showToast('يرجى كتابة اسم الطعم أو اللقاح', false);
     var chkD = document.getElementById('vr-check-doses').checked;
     var chkR = document.getElementById('vr-check-remaining').checked;
-    await db.vaccine_rules.put({ vaccine: name, dosesPerVial: doses, wastageAllowed: wast, destroyedAllowed: dest, checkDoses: chkD, checkRemaining: chkR });
+    var multiBatch = document.getElementById('vr-allow-multi-batch') ? document.getElementById('vr-allow-multi-batch').checked : false;
+    await db.vaccine_rules.put({ vaccine: name, dosesPerVial: doses, wastageAllowed: wast, destroyedAllowed: dest, checkDoses: chkD, checkRemaining: chkR, allowMultiBatch: multiBatch });
     await refreshVaccineRulesFromDB();
     document.getElementById('vr-name').value = '';
     document.getElementById('vr-doses').value = '';
@@ -4201,8 +4431,13 @@ async function exportMissingExcel() {
         const headerRow = sheet.addRow(PYTHON_COLS);
         headerRow.font = { bold: true };
 
-        // Data rows — plain, exactly like pandas dataframe_to_rows
-        data.forEach(r => {
+        // Data rows — sorted by Vaccination Location (مكتب الصحة) then Child Name, exactly like pandas
+        const _sortedMissing = [...data].sort((a, b) => {
+            const locCmp = (a['Vaccination Location'] || '').localeCompare(b['Vaccination Location'] || '', 'ar');
+            if (locCmp !== 0) return locCmp;
+            return (a['Child Name'] || '').localeCompare(b['Child Name'] || '', 'ar');
+        });
+        _sortedMissing.forEach(r => {
             sheet.addRow(PYTHON_COLS.map(col => {
                 const v = r[col];
                 if (col === 'Serial' && v && !isNaN(v)) return parseInt(v);
